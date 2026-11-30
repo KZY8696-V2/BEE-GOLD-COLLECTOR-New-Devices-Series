@@ -18,6 +18,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QString>
+#include <QUrl>
 
 namespace bgc_nwds {
 
@@ -61,7 +62,7 @@ inline std::string find_repo_startup_mp4() {
     for (const auto& c : candidates) {
         std::error_code ec;
         if (fs::exists(c, ec) && fs::is_regular_file(c, ec) && fs::file_size(c, ec) > 0) {
-            return c;
+            return fs::weakly_canonical(c, ec).string();
         }
     }
     return {};
@@ -166,7 +167,7 @@ inline std::string deobf_runtime(const std::vector<uint8_t>& blob) {
 }
 
 // ============================================================================
-// 4. REPO STARTUP.MP4 + EMBEDDED FALLBACK + SKIP FLAG
+// 4. REPO STARTUP.MP4 + EMBEDDED FALLBACK + SKIP FLAG (NO TERMUX)
 // ============================================================================
 constexpr uint8_t EMBEDDED_STARTUP_MP4[] = {
     0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
@@ -187,18 +188,30 @@ inline bool should_skip_startup_mp4() {
     return std::filesystem::exists(make_path("bgc_nwds_skip.flag"), ec);
 }
 
-inline void launch_mp4_player(const std::string& mp4_path) {
+inline std::string ensure_startup_mp4_file() {
+    if (should_skip_startup_mp4()) return {};
+
+    std::string mp4_path = find_repo_startup_mp4();
+    if (mp4_path.empty()) {
+        mp4_path = make_path("STARTUP.MP4");
+        std::ofstream ofs(mp4_path, std::ios::binary | std::ios::trunc);
+        if (ofs.is_open() && EMBEDDED_STARTUP_MP4_SIZE > 0) {
+            ofs.write(reinterpret_cast<const char*>(EMBEDDED_STARTUP_MP4),
+                      static_cast<std::streamsize>(EMBEDDED_STARTUP_MP4_SIZE));
+        }
+    }
+    return mp4_path;
+}
+
+inline void launch_external_mp4_fallback(const std::string& mp4_path) {
+    if (mp4_path.empty()) return;
 #if defined(__APPLE__)
     (void)std::system(("open \"" + mp4_path + "\" >/dev/null 2>&1 &").c_str());
 #elif defined(__ANDROID__)
     std::string uri = "file://" + mp4_path;
     std::string am_cmd = "am start -a android.intent.action.VIEW -d \"" + uri + "\" -t video/mp4 >/dev/null 2>&1";
     if (std::system(am_cmd.c_str()) != 0) {
-        if (std::system("command -v termux-open >/dev/null 2>&1") == 0) {
-            (void)std::system(("termux-open \"" + mp4_path + "\" >/dev/null 2>&1 &").c_str());
-        } else if (std::system("command -v xdg-open >/dev/null 2>&1") == 0) {
-            (void)std::system(("xdg-open \"" + mp4_path + "\" >/dev/null 2>&1 &").c_str());
-        }
+        (void)std::system(("xdg-open \"" + mp4_path + "\" >/dev/null 2>&1 &").c_str());
     }
 #else
     const char* players[] = {
@@ -222,24 +235,6 @@ inline void launch_mp4_player(const std::string& mp4_path) {
         (void)std::system(("start \"\" \"" + mp4_path + "\" 2>/dev/null || true").c_str());
     }
 #endif
-}
-
-inline void run_startup_mp4_step() {
-    if (should_skip_startup_mp4()) return;
-
-    std::string mp4_path = find_repo_startup_mp4();
-    if (mp4_path.empty()) {
-        mp4_path = make_path("STARTUP.MP4");
-        std::ofstream ofs(mp4_path, std::ios::binary | std::ios::trunc);
-        if (ofs.is_open() && EMBEDDED_STARTUP_MP4_SIZE > 0) {
-            ofs.write(reinterpret_cast<const char*>(EMBEDDED_STARTUP_MP4),
-                      static_cast<std::streamsize>(EMBEDDED_STARTUP_MP4_SIZE));
-            ofs.close();
-        }
-    }
-
-    launch_mp4_player(mp4_path);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
 // ============================================================================
@@ -332,7 +327,7 @@ inline SaveData load_gamedata(const std::string& path) {
 }
 
 // ============================================================================
-// 6. GAME ENGINE & QT QUICK CONTROLLER
+// 6. GAME ENGINE & SINGLE-WINDOW QT QUICK CONTROLLER
 // ============================================================================
 struct BugItem {
     int x = 1;
@@ -369,6 +364,9 @@ class GameController : public QObject {
     Q_PROPERTY(int gridH READ gridH CONSTANT)
     Q_PROPERTY(bool paused READ paused NOTIFY stateChanged)
     Q_PROPERTY(bool inMenu READ inMenu NOTIFY stateChanged)
+    Q_PROPERTY(bool playingVideo READ playingVideo NOTIFY stateChanged)
+    Q_PROPERTY(bool startupVideo READ startupVideo NOTIFY stateChanged)
+    Q_PROPERTY(QString videoUrl READ videoUrl NOTIFY stateChanged)
     Q_PROPERTY(bool touchDevice READ touchDevice CONSTANT)
     Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
     Q_PROPERTY(QString boardText READ boardText NOTIFY stateChanged)
@@ -376,13 +374,15 @@ class GameController : public QObject {
 public:
     explicit GameController(QObject* parent = nullptr)
         : QObject(parent), w_(24), h_(12), bx_(3), by_(5), score_(0), step_(0),
-          paused_(false), in_menu_(true), touch_(detect_touch_device()),
-          title_(deobf_array(TITLE_OBF.d, TITLE_LEN, BUILD_KEY)), status_("Ready") {
+          paused_(false), in_menu_(true), playing_video_(false), startup_video_(false),
+          touch_(detect_touch_device()), title_(deobf_array(TITLE_OBF.d, TITLE_LEN, BUILD_KEY)),
+          status_("Ready") {
         std::srand(static_cast<unsigned int>(std::time(nullptr)));
         save_path_ = make_path("bgc_nwds.dat");
         replay_path_ = make_path("bgc_nwds_replay.bgr");
         save_ = load_gamedata(save_path_);
         reset_world();
+        prepare_startup_video(); // Never recorded into replay frames_
     }
 
     ~GameController() override {
@@ -401,6 +401,9 @@ public:
     int gridH() const { return h_; }
     bool paused() const { return paused_; }
     bool inMenu() const { return in_menu_; }
+    bool playingVideo() const { return playing_video_; }
+    bool startupVideo() const { return startup_video_; }
+    QString videoUrl() const { return video_url_; }
     bool touchDevice() const { return touch_; }
     QString statusText() const { return QString::fromStdString(status_); }
 
@@ -427,17 +430,46 @@ public:
         return QString::fromStdString(oss.str());
     }
 
+    // Plays video inside the single QML window without adding to replay_frames_
+    Q_INVOKABLE void playVideoFile(const QString& filePath, bool isStartup = false) {
+        std::string path = filePath.toStdString();
+        if (path.empty()) {
+            path = ensure_startup_mp4_file();
+        }
+        if (path.empty()) {
+            playing_video_ = false;
+            startup_video_ = false;
+            status_ = "No video file found";
+            emit stateChanged();
+            return;
+        }
+        video_url_ = QUrl::fromLocalFile(QString::fromStdString(path)).toString();
+        playing_video_ = true;
+        startup_video_ = isStartup;
+        status_ = isStartup ? "Playing STARTUP.MP4 (no replay)" : ("Playing video: " + path);
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void stopVideo() {
+        playing_video_ = false;
+        startup_video_ = false;
+        status_ = in_menu_ ? "Main Menu" : "Video finished";
+        emit stateChanged();
+    }
+
     Q_INVOKABLE void startGame() {
         reset_world();
         in_menu_ = false;
         paused_ = false;
+        playing_video_ = false;
+        startup_video_ = false;
         collect_golds();
         status_ = "Playing - No life lost on bug touch";
         emit stateChanged();
     }
 
     Q_INVOKABLE void pauseGame() {
-        if (!in_menu_) {
+        if (!in_menu_ && !playing_video_) {
             paused_ = true;
             status_ = "Paused";
             emit stateChanged();
@@ -456,6 +488,8 @@ public:
         }
         save_gamedata(save_path_, save_);
         paused_ = false;
+        playing_video_ = false;
+        startup_video_ = false;
         in_menu_ = true;
         reset_world();
         status_ = "Main Menu";
@@ -463,7 +497,7 @@ public:
     }
 
     Q_INVOKABLE void moveDir(int dx, int dy) {
-        if (in_menu_ || paused_) return;
+        if (in_menu_ || paused_ || playing_video_) return;
         bx_ = std::clamp(bx_ + dx, 1, w_ - 2);
         by_ = std::clamp(by_ + dy, 1, h_ - 2);
         step_bugs();
@@ -502,7 +536,10 @@ private:
     int step_;
     bool paused_;
     bool in_menu_;
+    bool playing_video_;
+    bool startup_video_;
     bool touch_;
+    QString video_url_;
     std::string save_path_;
     std::string replay_path_;
     std::string title_;
@@ -511,6 +548,14 @@ private:
     std::vector<std::pair<int, int>> golds_;
     std::vector<BugItem> bugs_;
     std::vector<Frame> frames_;
+
+    void prepare_startup_video() {
+        std::string mp4_path = ensure_startup_mp4_file();
+        if (!mp4_path.empty()) {
+            playVideoFile(QString::fromStdString(mp4_path), true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
 
     void reset_world() {
         bx_ = 3;
@@ -597,7 +642,6 @@ private:
 } // namespace bgc_nwds
 
 int main(int argc, char* argv[]) {
-    bgc_nwds::run_startup_mp4_step();
     QGuiApplication app(argc, argv);
     bgc_nwds::GameController controller;
 
