@@ -7,12 +7,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iostream>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <QGuiApplication>
+#include <QObject>
+#include <QQmlApplicationEngine>
+#include <QQmlContext>
+#include <QString>
 
 namespace bgc_nwds {
 
@@ -63,21 +68,9 @@ inline std::string find_repo_startup_mp4() {
 }
 
 // ============================================================================
-// 2. TOUCH DEVICE DETECTION & TOUCH CONTROL SET
+// 2. TOUCH DEVICE DETECTION
 // ============================================================================
-struct TouchControls {
-    bool active = false;
-    std::string mode_label = "NON-TOUCH";
-    std::string up = "[TOUCH: UP]";
-    std::string down = "[TOUCH: DOWN]";
-    std::string left = "[TOUCH: LEFT]";
-    std::string right = "[TOUCH: RIGHT]";
-    std::string pause = "[TOUCH: PAUSE]";
-    std::string shot = "[TOUCH: SHOT]";
-    std::string replay = "[TOUCH: REPLAY]";
-};
-
-inline bool is_touch_device() {
+inline bool detect_touch_device() {
 #ifdef __ANDROID__
     return true;
 #endif
@@ -94,15 +87,6 @@ inline bool is_touch_device() {
         return true;
     }
     return false;
-}
-
-inline TouchControls detect_touch_controls() {
-    TouchControls tc;
-    tc.active = is_touch_device();
-    if (tc.active) {
-        tc.mode_label = "TOUCHSCREEN DETECTED";
-    }
-    return tc;
 }
 
 // ============================================================================
@@ -241,9 +225,7 @@ inline void launch_mp4_player(const std::string& mp4_path) {
 }
 
 inline void run_startup_mp4_step() {
-    if (should_skip_startup_mp4()) {
-        return;
-    }
+    if (should_skip_startup_mp4()) return;
 
     std::string mp4_path = find_repo_startup_mp4();
     if (mp4_path.empty()) {
@@ -261,7 +243,7 @@ inline void run_startup_mp4_step() {
 }
 
 // ============================================================================
-// 5. OBFUSCATED SETTINGS & SCORE SAVE
+// 5. OBFUSCATED SAVE DATA
 // ============================================================================
 struct SaveData {
     int best_score = 0;
@@ -350,49 +332,9 @@ inline SaveData load_gamedata(const std::string& path) {
 }
 
 // ============================================================================
-// 6. PAUSE STATE & ACTIONS (RESUME / MAIN MENU / QUIT GAME)
+// 6. GAME ENGINE & QT QUICK CONTROLLER
 // ============================================================================
-enum class PauseAction {
-    None,
-    Resume,
-    ReturnToMainMenu,
-    QuitGame
-};
-
-inline PauseAction read_pause_action() {
-    const char* env_p = std::getenv("BGC_PAUSE_ACTION");
-    if (env_p) {
-        if (std::strcmp(env_p, "menu") == 0) return PauseAction::ReturnToMainMenu;
-        if (std::strcmp(env_p, "quit") == 0) return PauseAction::QuitGame;
-        if (std::strcmp(env_p, "resume") == 0) return PauseAction::Resume;
-    }
-    std::string p_path = make_path("bgc_nwds_pause.cmd");
-    std::ifstream ifs(p_path);
-    if (!ifs.is_open()) return PauseAction::None;
-    std::string cmd;
-    if (!(ifs >> cmd)) return PauseAction::None;
-    ifs.close();
-    std::error_code ec;
-    std::filesystem::remove(p_path, ec);
-    if (cmd == "menu") return PauseAction::ReturnToMainMenu;
-    if (cmd == "quit") return PauseAction::QuitGame;
-    if (cmd == "resume") return PauseAction::Resume;
-    return PauseAction::None;
-}
-
-inline bool is_pause_requested() {
-    const char* env_pause = std::getenv("BGC_PAUSE");
-    if (env_pause && (std::strcmp(env_pause, "1") == 0 || std::strcmp(env_pause, "true") == 0)) {
-        return true;
-    }
-    std::error_code ec;
-    return std::filesystem::exists(make_path("bgc_nwds_pause.flag"), ec);
-}
-
-// ============================================================================
-// 7. GOLDS, BUGS (NO LIFE LOST ON TOUCH), REPLAY & SCREENSHOT ENGINE
-// ============================================================================
-struct BugEntity {
+struct BugItem {
     int x = 1;
     int y = 1;
     int dx = 1;
@@ -410,88 +352,148 @@ struct Frame {
 inline std::string now_stamp() {
     auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
     std::tm tm_v{};
-    std::tm* tm_ptr = std::localtime(&t);
-    if (tm_ptr) {
-        tm_v = *tm_ptr;
-    }
+    if (auto* p = std::localtime(&t)) tm_v = *p;
     std::ostringstream oss;
     oss << std::put_time(&tm_v, "%Y%m%d_%H%M%S");
     return oss.str();
 }
 
-class BeeGoldCore {
+class GameController : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(QString gameTitle READ gameTitle CONSTANT)
+    Q_PROPERTY(int score READ score NOTIFY stateChanged)
+    Q_PROPERTY(int bestScore READ bestScore NOTIFY stateChanged)
+    Q_PROPERTY(int beeX READ beeX NOTIFY stateChanged)
+    Q_PROPERTY(int beeY READ beeY NOTIFY stateChanged)
+    Q_PROPERTY(int gridW READ gridW CONSTANT)
+    Q_PROPERTY(int gridH READ gridH CONSTANT)
+    Q_PROPERTY(bool paused READ paused NOTIFY stateChanged)
+    Q_PROPERTY(bool inMenu READ inMenu NOTIFY stateChanged)
+    Q_PROPERTY(bool touchDevice READ touchDevice CONSTANT)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY stateChanged)
+    Q_PROPERTY(QString boardText READ boardText NOTIFY stateChanged)
+
 public:
-    BeeGoldCore() : w_(34), h_(14), bx_(4), by_(6), score_(0), step_(0), paused_(false) {
+    explicit GameController(QObject* parent = nullptr)
+        : QObject(parent), w_(24), h_(12), bx_(3), by_(5), score_(0), step_(0),
+          paused_(false), in_menu_(true), touch_(detect_touch_device()),
+          title_(deobf_array(TITLE_OBF.d, TITLE_LEN, BUILD_KEY)), status_("Ready") {
         std::srand(static_cast<unsigned int>(std::time(nullptr)));
         save_path_ = make_path("bgc_nwds.dat");
         replay_path_ = make_path("bgc_nwds_replay.bgr");
         save_ = load_gamedata(save_path_);
-        touch_ = detect_touch_controls();
         reset_world();
     }
 
-    void trigger_pause() {
-        paused_ = true;
-    }
-
-    PauseAction handle_pause_state() {
-        if (!paused_) return PauseAction::None;
-        PauseAction act = read_pause_action();
-        if (act == PauseAction::Resume) {
-            paused_ = false;
-            return PauseAction::Resume;
-        }
-        if (act == PauseAction::ReturnToMainMenu) {
-            paused_ = false;
-            reset_world();
-            return PauseAction::ReturnToMainMenu;
-        }
-        if (act == PauseAction::QuitGame) {
-            paused_ = false;
-            return PauseAction::QuitGame;
-        }
-        // Default safe continuation when no external pause command is queued
-        paused_ = false;
-        return PauseAction::Resume;
-    }
-
-    void run_headless_cycle(int ticks = 60) {
-        (void)deobf_array(TITLE_OBF.d, TITLE_LEN, BUILD_KEY);
-
-        reset_world();
-        collect_golds();
-
-        for (int i = 0; i < ticks; ++i) {
-            if (is_pause_requested() || i == ticks / 2) {
-                trigger_pause();
-                PauseAction pa = handle_pause_state();
-                if (pa == PauseAction::QuitGame) {
-                    break;
-                }
-                if (pa == PauseAction::ReturnToMainMenu) {
-                    reset_world();
-                }
-            }
-
-            step_bee_toward_nearest_gold();
-            step_bugs();
-            bool touch = touching_any_bug(); // No life lost on bug touch
-            collect_golds();
-            ++step_;
-            frames_.push_back({step_, bx_, by_, score_, touch, paused_});
-        }
-
-        if (score_ > save_.best_score) {
-            save_.best_score = score_;
-        }
+    ~GameController() override {
         save_gamedata(save_path_, save_);
         if (save_.replay_on && !frames_.empty()) {
             save_replay();
         }
-        save_screenshot();
     }
 
-    const TouchControls& touch_controls() const { return touch_; }
+    QString gameTitle() const { return QString::fromStdString(title_); }
+    int score() const { return score_; }
+    int bestScore() const { return save_.best_score; }
+    int beeX() const { return bx_; }
+    int beeY() const { return by_; }
+    int gridW() const { return w_; }
+    int gridH() const { return h_; }
+    bool paused() const { return paused_; }
+    bool inMenu() const { return in_menu_; }
+    bool touchDevice() const { return touch_; }
+    QString statusText() const { return QString::fromStdString(status_); }
+
+    std::vector<std::string> board_rows() const {
+        std::vector<std::string> rows(static_cast<size_t>(h_), std::string(static_cast<size_t>(w_), '.'));
+        for (int y = 0; y < h_; ++y) {
+            for (int x = 0; x < w_; ++x) {
+                if (y == 0 || y == h_ - 1 || x == 0 || x == w_ - 1) rows[y][x] = '#';
+            }
+        }
+        for (const auto& g : golds_) {
+            rows[static_cast<size_t>(g.second)][static_cast<size_t>(g.first)] = 'G';
+        }
+        for (const auto& b : bugs_) {
+            rows[static_cast<size_t>(b.y)][static_cast<size_t>(b.x)] = 'X';
+        }
+        rows[static_cast<size_t>(by_)][static_cast<size_t>(bx_)] = 'B';
+        return rows;
+    }
+
+    QString boardText() const {
+        std::ostringstream oss;
+        for (const auto& r : board_rows()) oss << r << "\n";
+        return QString::fromStdString(oss.str());
+    }
+
+    Q_INVOKABLE void startGame() {
+        reset_world();
+        in_menu_ = false;
+        paused_ = false;
+        collect_golds();
+        status_ = "Playing - No life lost on bug touch";
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void pauseGame() {
+        if (!in_menu_) {
+            paused_ = true;
+            status_ = "Paused";
+            emit stateChanged();
+        }
+    }
+
+    Q_INVOKABLE void resumeGame() {
+        paused_ = false;
+        status_ = "Resumed";
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void returnToMainMenu() {
+        if (save_.replay_on && !frames_.empty()) {
+            save_replay();
+        }
+        save_gamedata(save_path_, save_);
+        paused_ = false;
+        in_menu_ = true;
+        reset_world();
+        status_ = "Main Menu";
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void moveDir(int dx, int dy) {
+        if (in_menu_ || paused_) return;
+        bx_ = std::clamp(bx_ + dx, 1, w_ - 2);
+        by_ = std::clamp(by_ + dy, 1, h_ - 2);
+        step_bugs();
+        bool touch_bug = touching_any_bug(); // No life lost on bug touch
+        collect_golds();
+        ++step_;
+        frames_.push_back({step_, bx_, by_, score_, touch_bug, paused_});
+        status_ = touch_bug ? "Touched bug - No life lost!" : "Collecting gold (G)";
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void saveReplayNow() {
+        save_replay();
+        status_ = "Replay saved";
+        emit stateChanged();
+    }
+
+    Q_INVOKABLE void takeScreenshot() {
+        std::string fn = make_path("bgc_nwds_shot_" + now_stamp() + ".txt");
+        std::ofstream ofs(fn, std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "BGC NWDS SCREENSHOT | SCORE=" << score_ << " | BEST=" << save_.best_score << "\n";
+            for (const auto& r : board_rows()) ofs << r << "\n";
+            status_ = "Screenshot saved: " + fn;
+            emit stateChanged();
+        }
+    }
+
+signals:
+    void stateChanged();
 
 private:
     int w_, h_;
@@ -499,16 +501,19 @@ private:
     int score_;
     int step_;
     bool paused_;
+    bool in_menu_;
+    bool touch_;
     std::string save_path_;
     std::string replay_path_;
+    std::string title_;
+    std::string status_;
     SaveData save_;
-    TouchControls touch_;
     std::vector<std::pair<int, int>> golds_;
-    std::vector<BugEntity> bugs_;
+    std::vector<BugItem> bugs_;
     std::vector<Frame> frames_;
 
     void reset_world() {
-        bx_ = 4;
+        bx_ = 3;
         by_ = h_ / 2;
         score_ = 0;
         step_ = 0;
@@ -517,50 +522,32 @@ private:
         golds_.clear();
         bugs_.clear();
 
-        for (int i = 0; i < save_.gold_count; ++i) {
-            spawn_one_gold();
-        }
+        for (int i = 0; i < save_.gold_count; ++i) spawn_gold();
         for (int i = 0; i < save_.bug_count; ++i) {
-            int x = 6 + ((i * 5) % std::max(1, w_ - 8));
-            int y = 2 + ((i * 3) % std::max(1, h_ - 4));
-            int dx = (i % 2 == 0) ? 1 : -1;
-            int dy = ((i / 2) % 2 == 0) ? 1 : -1;
-            bugs_.push_back({x, y, dx, dy});
+            bugs_.push_back({
+                5 + ((i * 4) % std::max(1, w_ - 6)),
+                2 + ((i * 2) % std::max(1, h_ - 4)),
+                (i % 2 == 0) ? 1 : -1,
+                ((i / 2) % 2 == 0) ? 1 : -1
+            });
         }
     }
 
-    void spawn_one_gold() {
-        for (int attempt = 0; attempt < 100; ++attempt) {
+    void spawn_gold() {
+        for (int i = 0; i < 80; ++i) {
             int gx = 1 + (std::rand() % std::max(1, w_ - 2));
             int gy = 1 + (std::rand() % std::max(1, h_ - 2));
             if (gx == bx_ && gy == by_) continue;
-            bool dup = false;
+            bool exists = false;
             for (const auto& g : golds_) {
-                if (g.first == gx && g.second == gy) { dup = true; break; }
+                if (g.first == gx && g.second == gy) { exists = true; break; }
             }
-            if (!dup) {
+            if (!exists) {
                 golds_.push_back({gx, gy});
                 return;
             }
         }
         golds_.push_back({w_ - 2, 1});
-    }
-
-    void step_bee_toward_nearest_gold() {
-        if (golds_.empty()) return;
-        auto best = golds_[0];
-        int best_dist = std::abs(best.first - bx_) + std::abs(best.second - by_);
-        for (const auto& g : golds_) {
-            int d = std::abs(g.first - bx_) + std::abs(g.second - by_);
-            if (d < best_dist) {
-                best_dist = d;
-                best = g;
-            }
-        }
-        if (bx_ < best.first) bx_ = std::min(w_ - 2, bx_ + 1);
-        else if (bx_ > best.first) bx_ = std::max(1, bx_ - 1);
-        else if (by_ < best.second) by_ = std::min(h_ - 2, by_ + 1);
-        else if (by_ > best.second) by_ = std::max(1, by_ - 1);
     }
 
     void step_bugs() {
@@ -580,7 +567,7 @@ private:
                 score_ += 10 * save_.speed;
                 if (score_ > save_.best_score) save_.best_score = score_;
                 golds_.erase(golds_.begin() + static_cast<std::ptrdiff_t>(i));
-                spawn_one_gold();
+                spawn_gold();
             } else {
                 ++i;
             }
@@ -594,27 +581,10 @@ private:
         return false;
     }
 
-    std::vector<std::string> board() const {
-        std::vector<std::string> rows(static_cast<size_t>(h_), std::string(static_cast<size_t>(w_), ' '));
-        for (int y = 0; y < h_; ++y) {
-            for (int x = 0; x < w_; ++x) {
-                if (y == 0 || y == h_ - 1 || x == 0 || x == w_ - 1) rows[y][x] = '#';
-            }
-        }
-        for (const auto& g : golds_) {
-            rows[static_cast<size_t>(g.second)][static_cast<size_t>(g.first)] = 'G';
-        }
-        for (const auto& b : bugs_) {
-            rows[static_cast<size_t>(b.y)][static_cast<size_t>(b.x)] = 'X';
-        }
-        rows[static_cast<size_t>(by_)][static_cast<size_t>(bx_)] = 'B';
-        return rows;
-    }
-
     void save_replay() const {
         std::ofstream ofs(replay_path_, std::ios::trunc);
         if (!ofs.is_open()) return;
-        ofs << "BGC_NWDS_REPLAY_V4\nTOUCH=" << (touch_.active ? "1" : "0")
+        ofs << "BGC_NWDS_REPLAY_V5\nTOUCH=" << (touch_ ? "1" : "0")
             << "\nSCORE=" << score_ << "\nFRAMES=" << frames_.size() << "\n";
         for (const auto& f : frames_) {
             ofs << f.step << "," << f.bx << "," << f.by << ","
@@ -622,23 +592,20 @@ private:
                 << "," << (f.paused ? "1" : "0") << "\n";
         }
     }
-
-    void save_screenshot() const {
-        std::string fn = make_path("bgc_nwds_shot_" + now_stamp() + ".txt");
-        std::ofstream ofs(fn, std::ios::trunc);
-        if (!ofs.is_open()) return;
-        ofs << "BGC NWDS SCREENSHOT | MODE=" << touch_.mode_label
-            << " | SCORE=" << score_
-            << " | GOLDS=" << golds_.size() << " | BUGS=" << bugs_.size() << "\n";
-        for (const auto& r : board()) ofs << r << "\n";
-    }
 };
 
 } // namespace bgc_nwds
 
-int main() {
+int main(int argc, char* argv[]) {
     bgc_nwds::run_startup_mp4_step();
-    bgc_nwds::BeeGoldCore core;
-    core.run_headless_cycle(60);
-    return 0;
+    QGuiApplication app(argc, argv);
+    bgc_nwds::GameController controller;
+
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty("game", &controller);
+    engine.loadFromModule("BgcNwds", "Main");
+    if (engine.rootObjects().isEmpty()) {
+        return -1;
+    }
+    return app.exec();
 }
